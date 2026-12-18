@@ -14,7 +14,11 @@ import tempfile
 import urllib.parse
 import urllib.request
 
-API = 'https://api.github.com/repos/LizardByte/Sunshine/releases'
+API = 'https://api.github.com/repos/SunshineStream/Sunshine/releases'
+DOWNLOAD_PREFIXES = (
+    'https://github.com/SunshineStream/Sunshine/releases/download/',
+    'https://github.com/LizardByte/Sunshine/releases/download/',
+)
 AGENT = 'batocera-sunshine-service/0.1.0'
 
 
@@ -43,8 +47,8 @@ def select_asset(release, architecture):
     digest = asset.get('digest') or ''
     if not isinstance(digest, str) or not re.fullmatch(r'sha256:[0-9a-fA-F]{64}', digest):
         raise ValueError('Release has no published SHA-256 digest; refusing unverified installation')
-    url = asset['browser_download_url']
-    if not url.startswith('https://github.com/LizardByte/Sunshine/releases/download/'):
+    url = asset.get('browser_download_url')
+    if not isinstance(url, str) or not url.startswith(DOWNLOAD_PREFIXES):
         raise ValueError('Unexpected download origin')
     return asset
 

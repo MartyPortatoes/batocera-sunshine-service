@@ -21,6 +21,37 @@ class UpdateTests(unittest.TestCase):
                 'digest': 'sha256:' + hashlib.sha256(payload).hexdigest(),
                 'browser_download_url': 'https://github.com/LizardByte/Sunshine/releases/download/v1/' + name}
 
+    def test_canonical_release_for_stable_and_pinned_checks(self):
+        name = 'Sunshine_2026.914.233613_x86_64.AppImage'
+        release = {
+            'tag_name': 'v2026.914.233613',
+            'assets': [{
+                'name': name,
+                'size': 43883000,
+                'digest': 'sha256:6f80297a853bcf8cda114ff131b5c0a8c9a4d96a2a9c3dee1f04c39c54206846',
+                'browser_download_url': ('https://github.com/SunshineStream/Sunshine/releases/'
+                                         'download/v2026.914.233613/' + name),
+            }],
+        }
+        api = 'https://api.github.com/repos/SunshineStream/Sunshine/releases'
+        for version, suffix in [('stable', '/latest'), ('2026.914.233613', '/tags/v2026.914.233613')]:
+            with self.subTest(version=version), patch.object(updater.platform, 'machine', return_value='x86_64'):
+                response = io.BytesIO(json.dumps(release).encode())
+                with patch('urllib.request.urlopen', return_value=response) as request:
+                    self.assertEqual(updater.main([version, '--check']), 0)
+                    self.assertEqual(request.call_count, 1)
+                    self.assertEqual(request.call_args.args[0].full_url, api + suffix)
+
+    def test_rejects_unrelated_repositories_and_missing_digest(self):
+        asset = self.asset()
+        for repo in ('SunshineStream/Other', 'Other/Sunshine', 'LizardByte/Sunshine-fork'):
+            url = f"https://github.com/{repo}/releases/download/v1/{asset['name']}"
+            with self.subTest(repo=repo), self.assertRaisesRegex(ValueError, 'Unexpected download origin'):
+                updater.select_asset({'assets': [dict(asset, browser_download_url=url)]}, 'x86_64')
+        del asset['digest']
+        with self.assertRaisesRegex(ValueError, 'no published SHA-256'):
+            updater.select_asset({'assets': [asset]}, 'x86_64')
+
     def test_current_and_legacy_asset_names(self):
         for name in ['Sunshine_2026.914.233613_x86_64.AppImage', 'sunshine.AppImage']:
             asset = self.asset(name=name)

@@ -4,7 +4,15 @@ Initial deployment target: Batocera **43.1 x86_64 / Xorg**, Intel Core i5-12400F
 
 The existing persistent 64-bit `libwayland-client.so.0` workaround is retained. This is a tested-machine configuration, not a blanket compatibility claim for every Batocera or GPU release.
 
-## Validation status
+## Wrapper upgrade reported December 17, 2026
+
+The operator tested the `ba368dd` wrapper on Batocera 43.1 with a local updater fix for the SunshineStream release URLs. The host kept Sunshine 2026.914.233613 selected and used a [dedicated compatibility directory](README.md#migrate-shared-compatibility-libraries-if-needed) with regular files named `libwayland-client.so.0` and `libnvidia-fbc.so.1`.
+
+- The operator reported 29 passing tests, successful stable and pinned release checks, and unchanged application settings, pairings and TLS credentials.
+- After a Sunshine-only restart, the operator confirmed one instance, Xorg capture via NvFBC, H.264 and HEVC NVENC, writable input devices, discovery and an authenticated web interface.
+- Boot dispatch passed with a stub AppImage in isolation. A real reboot and paired Moonlight streaming test remain outstanding for this upgrade.
+
+## Earlier validation (November 2026)
 
 - Ten updater integrity/failure and Linux service lifecycle tests passed on the target Batocera version; ShellCheck 0.11.0 passed locally and GitHub Actions passed on Ubuntu.
 - Real Sunshine deployment: passed, using the existing persistent library workaround.

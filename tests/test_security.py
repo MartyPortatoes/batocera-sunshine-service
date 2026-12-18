@@ -59,6 +59,41 @@ class SecurityTests(unittest.TestCase):
         self.env['SUNSHINE_LIBRARY_PATH'] = str(self.libs) + ':/tmp'
         self.assertNotEqual(self.call().returncode, 0)
 
+    def test_install_points_to_migration_before_replacing_files(self):
+        (self.libs / 'libwayland-client.so.0').symlink_to(self.image)
+        wrapper = self.root / 'services/sunshine'
+        wrapper.parent.mkdir()
+        wrapper.write_text('existing wrapper')
+        updater = self.root / 'bin/sunshine-update'
+        updater.write_text('existing updater')
+        # Invalid version also prevents network access if the preflight regresses.
+        result = subprocess.run(['bash', str(SERVICE.parent / 'install.sh'), 'invalid'],
+                                env=self.env, capture_output=True, text=True, timeout=10)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('README.md', result.stderr)
+        self.assertIn('./sunshine check', result.stderr)
+        self.assertEqual(wrapper.read_text(), 'existing wrapper')
+        self.assertEqual(updater.read_text(), 'existing updater')
+
+    def test_dedicated_library_directory_preserves_shared_symlinks(self):
+        names = [('libwayland-client.so.0.21.0', 'libwayland-client.so.0'),
+                 ('libnvidia-fbc.so.590.48.01', 'libnvidia-fbc.so.1')]
+        for source, name in names:
+            (self.libs / source).write_bytes(b'test library')
+            (self.libs / name).symlink_to(source)
+        self.assertNotEqual(self.call().returncode, 0)
+        private = self.root / 'sunshine-compat-libs'
+        private.mkdir(mode=0o700)
+        for source, name in names:
+            destination = private / name
+            destination.write_bytes((self.libs / source).read_bytes())
+            destination.chmod(0o644)
+        self.config.write_text(f'SUNSHINE_LIBRARY_PATH={private}\n')
+        result = self.call()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for source, name in names:
+            self.assertEqual(os.readlink(self.libs / name), source)
+
     def test_log_links_and_directory(self):
         target = self.root / 'target'
         target.write_text('untouched')

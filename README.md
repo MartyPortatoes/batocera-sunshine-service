@@ -1,8 +1,8 @@
 # Batocera Sunshine Service
 
-A Batocera user service for the official [Sunshine](https://github.com/LizardByte/Sunshine) AppImage. Based on [n2qz/batocera-service-sunshine](https://github.com/n2qz/batocera-service-sunshine), with credit to maximumentropy/n2qz. Distributed under the same CC0-1.0 license.
+A Batocera user service for the official [Sunshine](https://github.com/SunshineStream/Sunshine) AppImage. Based on [n2qz/batocera-service-sunshine](https://github.com/n2qz/batocera-service-sunshine), with credit to maximumentropy/n2qz. Distributed under the same CC0-1.0 license.
 
-This project maintains the Batocera integration; Sunshine itself remains an upstream LizardByte project.
+This project maintains the Batocera integration. Sunshine is maintained separately by the upstream project.
 
 ## Features
 
@@ -19,9 +19,95 @@ Batocera x86_64 using Xorg, Bash, Python 3.9+, `flock`, and the standard Linux p
 
 The service runs as root, as Batocera user services normally do. Protect the whole installation, including the AppImage and updater. [Batocera security guidance](https://wiki.batocera.org/security) explains how to enable Enforce Security and restrict Samba access. Disable sharing when unnecessary. Anyone who can write userdata as root can replace the service itself, bypassing local permission checks.
 
-## Install or migrate
+## Before installing or upgrading
 
-Download a tagged project release or clone this repository, inspect the scripts, and run them on Batocera. For an existing n2qz installation, stop the old service first:
+Run these steps as root from the unpacked, inspected source directory. **Leave the old service running during preparation.** For a fresh install, skip the backup. For an existing installation, save the scripts, launcher configuration and current AppImage selection **before editing anything**. Keep the printed backup path private.
+
+```bash
+(
+    set -eu
+    umask 077
+    cd /userdata/system
+    backup=$(mktemp -d .sunshine-backup.XXXXXX)
+    if [ -d bin ]; then
+        exec 9>>bin/.sunshine-update.lock
+        flock -x 9
+    fi
+    for file in services/sunshine bin/sunshine-update configs/sunshine-service.conf; do
+        if [ -L "$file" ]; then echo "Inspect link before proceeding: $file" >&2; exit 1; fi
+        if [ -f "$file" ]; then cp -p "$file" "$backup/"; fi
+    done
+    if [ -L bin/sunshine-service-current ]; then
+        readlink bin/sunshine-service-current > "$backup/selector"
+    fi
+    echo "Backup: $PWD/$backup"
+)
+```
+
+### Migrate shared compatibility libraries if needed
+
+Skip this step if the host needs no extra libraries and the default `extra-libs` directory is absent or passes validation. The launcher rejects symlinks anywhere in its library directory. Leave shared files and links intact. If the default directory contains links, point Sunshine to a separate private directory, empty if no libraries are needed.
+
+The following example is specific to a Batocera 43.1 machine with NVIDIA driver 590.48.01. **Only copy libraries already required by your host.** Confirm the trusted, 64-bit source files match your installed versions. Adjust the versioned source names as needed and keep the exact loader names on the right. Use a fresh directory.
+
+```bash
+(
+    set -eu
+    cd /userdata/system
+    mkdir -m 0700 sunshine-compat-libs
+    install -m 0644 extra-libs/libwayland-client.so.0.21.0 sunshine-compat-libs/libwayland-client.so.0
+    cmp extra-libs/libwayland-client.so.0.21.0 sunshine-compat-libs/libwayland-client.so.0
+    install -m 0644 extra-libs/libnvidia-fbc.so.590.48.01 sunshine-compat-libs/libnvidia-fbc.so.1
+    cmp extra-libs/libnvidia-fbc.so.590.48.01 sunshine-compat-libs/libnvidia-fbc.so.1
+)
+```
+
+Create or edit `/userdata/system/configs/sunshine-service.conf` as a regular, root-owned file with mode `0600`. Preserve other supported [literal settings](#configuration-and-compatibility-libraries). Set the library path once:
+
+```ini
+SUNSHINE_LIBRARY_PATH=/userdata/system/sunshine-compat-libs
+```
+
+### Check before stopping Sunshine
+
+Run `./sunshine check` from the **new source directory** while the old service is still running. This offline check validates the launcher configuration, library tree and log paths. Resolve any error before proceeding. It does not verify the AppImage or test streaming.
+
+Wait until games and streams are idle before stopping or restarting Sunshine. Check active connections and recent disconnect events if a disconnected Desktop session still reports `BUSY`. Choose **one** of the following paths.
+
+## Upgrade only the wrapper and updater
+
+Use this path for an existing installation with the managed `bin/sunshine-service-current` selector and no custom `SUNSHINE_APPIMAGE` override. Skip the full installer. Confirm that the backup above contains both scripts and the selector record. Check the selected file against the publisher's size and SHA-256 for its exact release.
+
+The example below is pinned to the [v2026.914.233613 x86_64 AppImage](https://api.github.com/repos/SunshineStream/Sunshine/releases/tags/v2026.914.233613). For a different release, substitute its published size and digest. The block takes the updater lock and stages each script on the destination filesystem. Each rename is atomic, so if the second fails, restore both scripts before restarting.
+
+```bash
+(
+    set -eu
+    umask 077
+    root=/userdata/system
+    exec 9>>"$root/bin/.sunshine-update.lock"
+    flock -x 9
+    ./sunshine check
+    image="$root/bin/sunshine-service-current"
+    test -L "$image" && test -f "$image" && test -x "$image" || exit 1
+    test "$(stat -Lc %s "$image")" = 43883000
+    echo "6f80297a853bcf8cda114ff131b5c0a8c9a4d96a2a9c3dee1f04c39c54206846  $image" | sha256sum -c -
+    wrapper=$(mktemp "$root/services/.sunshine.XXXXXX")
+    updater=$(mktemp "$root/bin/.sunshine-update.XXXXXX")
+    install -m 0755 ./sunshine "$wrapper"
+    install -m 0755 ./sunshine-update "$updater"
+    mv -f "$wrapper" "$root/services/sunshine"
+    mv -f "$updater" "$root/bin/sunshine-update"
+)
+```
+
+After success, compare `readlink /userdata/system/bin/sunshine-service-current` with the saved selector. Restart only Sunshine with `/userdata/system/services/sunshine restart`, then [verify service and streaming](#troubleshooting). The procedure leaves the selected image, rollback history and `/userdata/system/.config/sunshine` (apps, pairings and credentials) untouched.
+
+**Wrapper recovery:** Stop Sunshine when idle. Under the same updater lock, stage and rename the backed-up `sunshine` and `sunshine-update` as above. Restore the original launcher configuration with mode `0600`, or move the new override file aside if there was no previous file. Start Sunshine again. The updater's `--rollback` switches AppImages only.
+
+## Full install or migration
+
+Use this path for a new installation, migration from n2qz, or an intentional AppImage selection change. Skip the stop command on a fresh installation.
 
 ```bash
 batocera-services stop sunshine
@@ -74,7 +160,7 @@ New downloads include both the release version and the SHA-256 digest in their f
 
 ## Configuration and compatibility libraries
 
-Copy `sunshine-service.conf.example` to `/userdata/system/configs/sunshine-service.conf` if needed. Defaults use display `:0.0`, disable the system tray, and use `/userdata/system/extra-libs` if present. The launcher clears inherited `LD_LIBRARY_PATH`.
+For a new configuration, install `sunshine-service.conf.example` as `/userdata/system/configs/sunshine-service.conf` with mode `0600`. Defaults use display `:0.0`, disable the system tray, and use `/userdata/system/extra-libs` if present. The launcher clears inherited `LD_LIBRARY_PATH`.
 
 Before upgrading, review existing files. Keep only the five settings shown in the example, one literal assignment per line. Simple quotes and a leading `$ROOT/` or `${ROOT}/` are supported. Remove shell commands and put comments on separate lines. Keep the configuration root-owned with mode 600. Use absolute paths. The PID file override is environment-only.
 

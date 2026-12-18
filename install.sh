@@ -10,7 +10,11 @@ command -v python3 >/dev/null
 umask 077
 command -v flock >/dev/null
 mkdir -p "$ROOT/services" "$ROOT/bin" "$ROOT/configs" "$ROOT/logs"
-"$SOURCE/sunshine" check
+if ! "$SOURCE/sunshine" check; then
+    echo 'Preflight failed. See "Before installing or upgrading" in README.md for configuration and library migration.' >&2
+    echo 'Run ./sunshine check from the source directory before retrying.' >&2
+    exit 1
+fi
 # Verify and select the artifact before replacing an existing service.
 "$SOURCE/sunshine-update" "${1:-stable}" --activate
 install -m 755 "$SOURCE/sunshine" "$ROOT/services/sunshine.staged"
