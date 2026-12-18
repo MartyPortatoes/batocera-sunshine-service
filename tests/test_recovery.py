@@ -100,9 +100,11 @@ touch recovered
         service.parent.mkdir()
         service.symlink_to(Path(__file__).resolve().parents[1] / 'sunshine')
         config = self.root / 'configs/sunshine-service.conf'
-        config.parent.mkdir()
+        config.parent.mkdir(mode=0o700)
         config.write_text('SUNSHINE_DISPLAY=:551.0\nSUNSHINE_LOGFILE="$ROOT/probe.log"\n')
         (self.root / 'probe.log').write_text('private line\nFound H.264 encoder: h264_nvenc\n')
+        config.chmod(0o600)
+        (self.root / 'probe.log').chmod(0o600)
         result = subprocess.run([str(service), 'diagnose'],
                                 capture_output=True, text=True)
         self.assertIn(':551.0', result.stdout)

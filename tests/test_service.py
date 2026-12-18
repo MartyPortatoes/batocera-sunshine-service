@@ -52,9 +52,10 @@ class ServiceTests(unittest.TestCase):
             other.wait()
 
     def test_restart_preserves_existing_log(self):
-        (self.root / 'logs').mkdir()
+        (self.root / 'logs').mkdir(mode=0o700)
         log = self.root / 'logs/sunshine.log'
         log.write_text('previous startup\n')
+        log.chmod(0o600)
         self.call('start')
         old = self.pidfile.read_text()
         self.call('restart')
@@ -100,12 +101,14 @@ time.sleep(12)
     def test_rotation_only_at_start_above_limit(self):
         self.env['SUNSHINE_LOG_MAX_BYTES'] = '8'
         log = self.root / 'logs/sunshine.log'
-        log.parent.mkdir()
+        log.parent.mkdir(mode=0o700)
         log.write_text('old startup\n')
+        log.chmod(0o600)
         self.call('start')
         archive = log.with_name('sunshine.log.1')
         self.assertEqual(archive.read_text(), 'old startup\n')
         log.write_text('new startup\n')
+        log.chmod(0o600)
         self.call('start')
         self.assertEqual(log.read_text(), 'new startup\n')
 

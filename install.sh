@@ -7,9 +7,10 @@ if [[ "$ROOT" == /userdata/system && "$EUID" -ne 0 ]]; then
     exit 1
 fi
 command -v python3 >/dev/null
-command -v setsid >/dev/null
+umask 077
 command -v flock >/dev/null
 mkdir -p "$ROOT/services" "$ROOT/bin" "$ROOT/configs" "$ROOT/logs"
+"$SOURCE/sunshine" check
 # Verify and select the artifact before replacing an existing service.
 "$SOURCE/sunshine-update" "${1:-stable}" --activate
 install -m 755 "$SOURCE/sunshine" "$ROOT/services/sunshine.staged"

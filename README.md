@@ -15,9 +15,9 @@ This project maintains the Batocera integration; Sunshine itself remains an upst
 
 ## Requirements
 
-Batocera x86_64 using Xorg, Bash, Python 3.9+, `setsid`, `flock`, and the standard Linux process tools. ARM and Wayland hosting are outside the initial support scope.
+Batocera x86_64 using Xorg, Bash, Python 3.9+, `flock`, and the standard Linux process tools. ARM and Wayland hosting are outside the initial support scope.
 
-The service runs as root, as Batocera user services normally do. The configuration file is trusted Bash code; keep it root-owned and private.
+The service runs as root, as Batocera user services normally do. Protect the whole installation, including the AppImage and updater. [Batocera security guidance](https://wiki.batocera.org/security) explains how to enable Enforce Security and restrict Samba access. Disable sharing when unnecessary. Anyone who can write userdata as root can replace the service itself, bypassing local permission checks.
 
 ## Install or migrate
 
@@ -74,7 +74,11 @@ New downloads include both the release version and the SHA-256 digest in their f
 
 ## Configuration and compatibility libraries
 
-Copy `sunshine-service.conf.example` to `/userdata/system/configs/sunshine-service.conf` if needed. Defaults use display `:0.0`, disable the system tray, and prepend `/userdata/system/extra-libs` to the process's library search path.
+Copy `sunshine-service.conf.example` to `/userdata/system/configs/sunshine-service.conf` if needed. Defaults use display `:0.0`, disable the system tray, and use `/userdata/system/extra-libs` if present. The launcher clears inherited `LD_LIBRARY_PATH`.
+
+Before upgrading, review existing files. Keep only the five settings shown in the example, one literal assignment per line. Simple quotes and a leading `$ROOT/` or `${ROOT}/` are supported. Remove shell commands and put comments on separate lines. Keep the configuration root-owned with mode 600. Use absolute paths. The PID file override is environment-only.
+
+Keep configuration, libraries and logs under root-owned directories without group or other write access. Use one dedicated library directory containing real files, including the required library under its exact loader filename. Links and writable library entries are rejected. Existing logs must be regular, single-link files without group or other write access. Startup sets log permissions to 600. Filesystems that cannot enforce these restrictions may fail validation. Run `./sunshine check` before installing to validate these settings offline. Stop and status remain available when validation fails.
 
 Some Batocera 43.1 installations need a compatible **64-bit** `libwayland-client.so.0` even when capturing Xorg. Supply it from a trusted, license-compliant distribution in a persistent directory and configure `SUNSHINE_LIBRARY_PATH`. This repository does not bundle that library or install arbitrary system packages. Recheck ABI compatibility after OS or Sunshine updates.
 
@@ -88,7 +92,7 @@ batocera-services status sunshine
 tail -100 /userdata/system/logs/sunshine.log
 ```
 
-- Offline diagnostics check required commands, the configured executable, the local X11 socket, input device access and encoder messages in the last 500 log lines. Missing commands or executable give a nonzero exit. Display, input and encoder hints are advisory and may reflect a previous session.
+- Offline diagnostics check required commands, the configured executable, the local X11 socket, input device access and encoder messages in the last 500 log lines (up to 1 MiB). Missing commands or executable give a nonzero exit. Display, input and encoder hints are advisory and may reflect a previous session.
 - Stop waits up to about ten seconds for the process group. If children remain, it reports failure and blocks a duplicate start. Inspect the remaining processes before retrying.
 - A running process or reachable web UI does not prove streaming works. Check hardware encoder detection, video, audio, controllers, and game launch/exit with Moonlight.
 - Recent Sunshine releases changed virtual input. Check `/dev/uhid`, `/dev/uinput`, and controller mappings if input changes after an update.

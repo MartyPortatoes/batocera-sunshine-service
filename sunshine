@@ -3,14 +3,161 @@
 set -u
 
 ROOT=${SUNSHINE_SERVICE_ROOT:-/userdata/system}
-CONFIG=${SUNSHINE_SERVICE_CONFIG:-$ROOT/configs/sunshine-service.conf}
-# shellcheck source=/dev/null
-[[ ! -f "$CONFIG" ]] || source "$CONFIG"
-APPIMAGE=${SUNSHINE_APPIMAGE:-$ROOT/bin/sunshine-service-current}
+unset LD_LIBRARY_PATH
+umask 077
 PIDFILE=${SUNSHINE_PIDFILE:-/var/run/batocera-sunshine.pid}
-LOGFILE=${SUNSHINE_LOGFILE:-$ROOT/logs/sunshine.log}
-DISPLAY_VALUE=${SUNSHINE_DISPLAY:-:0.0}
-LIBRARY_PATH=${SUNSHINE_LIBRARY_PATH:-$ROOT/extra-libs}
+
+# Keep the launcher in this file so the installed service stays self-contained.
+# exec preserves the PID tracked by Bash. Isolate Python from user modules.
+launcher() {
+    exec python3 -I -S - "$1" "$ROOT" <<'PY'
+import os
+from pathlib import Path
+import re
+import stat
+import sys
+
+action, root = sys.argv[1:]
+
+
+def require(condition, message):
+    if not condition:
+        sys.exit(message)
+
+
+def trusted(path, info, kind):
+    require(kind(info.st_mode) and info.st_uid == os.geteuid()
+            and not info.st_mode & 0o022, f"Unsafe type, owner or permissions: {path}")
+
+
+def parents(path):
+    require(path.is_absolute() and '..' not in path.parts, "Expected absolute path without ..")
+    for directory in reversed(path.parents):
+        try:
+            info = directory.lstat()
+        except FileNotFoundError:
+            break
+        # Allow private test roots under a root-owned sticky directory.
+        if (directory == Path('/tmp') and info.st_uid == 0 and stat.S_ISDIR(info.st_mode)
+                and info.st_mode & stat.S_ISVTX and path.parent != directory
+                and Path(*path.parts[:3]).is_dir()):
+            continue
+        require(info.st_uid in (0, os.geteuid()) and stat.S_ISDIR(info.st_mode)
+                and not info.st_mode & 0o022, f"Unsafe directory: {directory}")
+
+
+def regular(path):
+    parents(path)
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return False
+    trusted(path, info, stat.S_ISREG)
+    require(info.st_nlink == 1, f"Hard link rejected: {path}")
+    return True
+
+
+def checked_open(path, flags):
+    fd = os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    info = os.fstat(fd)
+    trusted(path, info, stat.S_ISREG)
+    require(info.st_nlink == 1, f"Hard link rejected: {path}")
+    return fd
+
+
+def settings():
+    values = dict(DISPLAY=':0.0', APPIMAGE=root+'/bin/sunshine-service-current',
+                  LOGFILE=root+'/logs/sunshine.log', LOG_MAX_BYTES='10485760',
+                  LIBRARY_PATH=root+'/extra-libs')
+    for key in values:
+        values[key] = os.getenv('SUNSHINE_'+key) or values[key]
+    path = Path(os.getenv('SUNSHINE_SERVICE_CONFIG') or root+'/configs/sunshine-service.conf')
+    if regular(path):
+        with os.fdopen(checked_open(path, os.O_RDONLY)) as config:
+            require(not os.fstat(config.fileno()).st_mode & 0o077,
+                    f"Keep configuration private (mode 600): {path}")
+            for number, line in enumerate(config, 1):
+                line = line.strip()
+                if not line or line.startswith('#'):
+                    continue
+                key, sep, value = line.partition('=')
+                name = key.removeprefix('SUNSHINE_')
+                error = f"Invalid configuration at line {number}"
+                require(sep and key.startswith('SUNSHINE_') and name in values, error)
+                if len(value) >= 2 and value[0] in "'\"" and value[-1] == value[0]:
+                    value = value[1:-1]
+                value = value.replace('${ROOT}/', '$ROOT/', 1)
+                prefix = value.startswith('$ROOT/')
+                literal = value[6:] if prefix else value
+                require(re.fullmatch(r'[a-zA-Z0-9_./:+ -]+', literal), error)
+                values[name] = root+'/'+literal if prefix else literal
+    return values
+
+
+def libraries(directory):
+    require(not any(c in str(directory) for c in ':;'), "Expected one library directory")
+    parents(directory)
+    try:
+        info = directory.lstat()
+    except FileNotFoundError:
+        return
+    trusted(directory, info, stat.S_ISDIR)
+    def inspect(folder):
+        for entry in folder.iterdir():
+            info = entry.lstat()
+            if stat.S_ISDIR(info.st_mode):
+                trusted(entry, info, stat.S_ISDIR)
+                inspect(entry)
+            else:
+                trusted(entry, info, stat.S_ISREG)
+
+    inspect(directory)
+    os.environ['LD_LIBRARY_PATH'] = str(directory)
+
+
+def main():
+    cfg = settings()
+    image = Path(cfg['APPIMAGE'])
+    log = Path(cfg['LOGFILE'])
+    limit = cfg['LOG_MAX_BYTES']
+    require(re.fullmatch(r'0|[1-9][0-9]{0,17}', limit), 'Invalid SUNSHINE_LOG_MAX_BYTES')
+    libraries(Path(cfg['LIBRARY_PATH']))
+    exists = regular(log)
+    if action == 'check':
+        return
+    if action == 'diagnose':
+        print(cfg['DISPLAY'])
+        print(image)
+        if exists:
+            with os.fdopen(checked_open(log, os.O_RDONLY), 'rb') as stream:
+                stream.seek(max(0, os.fstat(stream.fileno()).st_size - 1048576))
+                recent = stream.read(1048576).splitlines()[-500:]
+                for codec in ('H.264', 'HEVC', 'AV1'):
+                    if any(f'Found {codec} encoder:'.encode() in line for line in recent):
+                        print(codec)
+        return
+    require(image.is_absolute() and image.is_file() and os.access(image, os.X_OK),
+            "Sunshine is not installed or executable")
+    log.parent.mkdir(parents=True, exist_ok=True)
+    if exists and int(limit) and log.stat().st_size >= int(limit):
+        log.replace(str(log)+'.1')
+    fd = checked_open(log, os.O_WRONLY | os.O_APPEND | os.O_CREAT)
+    os.fchmod(fd, 0o600)
+    os.dup2(fd, 1)
+    os.dup2(fd, 2)
+    os.close(fd)
+    os.dup2(os.open(os.devnull, os.O_RDONLY), 0)
+    os.environ.update(HOME=root, DISPLAY=cfg['DISPLAY'])
+    os.setsid()
+    os.execv(image, [str(image), 'system_tray=disabled'])
+
+
+try:
+    main()
+except (OSError, ValueError) as error:
+    sys.exit(f"Sunshine launcher: {error}")
+PY
+}
 
 # /proc/PID/stat fields 3 onward follow the last ") " (comm can contain spaces).
 process_info() {
@@ -40,37 +187,14 @@ children_remain() {
         kill -0 -- "-$pid" 2>/dev/null
 }
 
-prepare_log() {
-    local limit=${SUNSHINE_LOG_MAX_BYTES:-10485760} size
-    mkdir -p "$(dirname "$LOGFILE")" || return 1
-    if [[ ! "$limit" =~ ^(0|[1-9][0-9]{0,17})$ ]]; then
-        echo 'Invalid SUNSHINE_LOG_MAX_BYTES' >&2
-        return 1
-    fi
-    if [[ "$limit" != 0 && -f "$LOGFILE" && ! -L "$LOGFILE" ]]; then
-        size=$(stat -c %s -- "$LOGFILE") || return 1
-        if (( size >= limit )); then
-            mv -f -- "$LOGFILE" "$LOGFILE.1" || return 1
-        fi
-    fi
-}
-
 start() {
     if running; then echo "sunshine is already running (PID $pid)"; return 0; fi
     if children_remain; then echo 'Sunshine children still running' >&2; return 1; fi
-    if [[ ! -x "$APPIMAGE" ]]; then
-        echo "Sunshine is not installed: run sunshine-update VERSION --activate first" >&2
-        return 1
-    fi
     if [[ -L "$PIDFILE" || ( -e "$PIDFILE" && ! -f "$PIDFILE" ) ]]; then
         echo "Invalid PID file: $PIDFILE" >&2
         return 1
     fi
-    prepare_log || return 1
-    # A separate process group contains the AppImage runtime and its children.
-    setsid env HOME="$ROOT" DISPLAY="$DISPLAY_VALUE" \
-        LD_LIBRARY_PATH="$LIBRARY_PATH${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
-        "$APPIMAGE" system_tray=disabled >> "$LOGFILE" 2>&1 < /dev/null 9>&- &
+    launcher start 9>&- &
     local child=$! started=
     for ((n=0; n<20; n++)); do
         process_info "$child" || break
@@ -98,7 +222,7 @@ start() {
         wait "$child" 2>/dev/null || :
     fi
     rm -f "$PIDFILE"
-    echo "Sunshine failed to start; inspect $LOGFILE" >&2
+    echo "Sunshine failed to start; inspect the service log" >&2
     return 1
 }
 
@@ -124,23 +248,28 @@ stop() {
 
 # Offline hints only. Never start Sunshine or print unfiltered log lines.
 diagnose() {
-    local tool device recent='' codec found=0 failed=0
-    for tool in bash python3 setsid flock stat mv mkdir dirname rm tail; do
+    local tool device codec failed=0 report display image
+    local -a fields
+    report=$(launcher diagnose) || return 1
+    mapfile -t fields <<< "$report"
+    display=${fields[0]}
+    image=${fields[1]}
+    for tool in bash python3 flock mkdir dirname rm; do
         if ! command -v "$tool" >/dev/null; then
             echo "Missing dependency: $tool"
             failed=1
         fi
     done
-    if [[ -f "$APPIMAGE" && -x "$APPIMAGE" ]]; then
+    if [[ -f "$image" && -x "$image" ]]; then
         echo 'AppImage executable'
     else
         echo 'AppImage missing or not executable'
         failed=1
     fi
-    if [[ "$DISPLAY_VALUE" =~ ^:([0-9]+)(\.[0-9]+)?$ && -S "/tmp/.X11-unix/X${BASH_REMATCH[1]}" ]]; then
-        echo "X11 socket present for $DISPLAY_VALUE"
+    if [[ "$display" =~ ^:([0-9]+)(\.[0-9]+)?$ && -S "/tmp/.X11-unix/X${BASH_REMATCH[1]}" ]]; then
+        echo "X11 socket present for $display"
     else
-        echo "Check X11 display $DISPLAY_VALUE (local socket unconfirmed)"
+        echo "Check X11 display $display (local socket unconfirmed)"
     fi
     for device in /dev/uhid /dev/uinput; do
         if [[ -c "$device" && -w "$device" ]]; then
@@ -149,23 +278,18 @@ diagnose() {
             echo "Check $device access"
         fi
     done
-    if [[ -f "$LOGFILE" && -r "$LOGFILE" ]]; then
-        recent=$(tail -n 500 -- "$LOGFILE")
-    fi
-    for codec in H.264 HEVC AV1; do
-        if [[ "$recent" == *"Found $codec encoder:"* ]]; then
-            echo "$codec encoder reported in recent log"
-            found=1
-        fi
+    for codec in "${fields[@]:2}"; do
+        echo "$codec encoder reported in recent log"
     done
-    if (( ! found )); then echo 'Encoder support unconfirmed in recent log'; fi
+    if (( ${#fields[@]} == 2 )); then echo 'Encoder support unconfirmed in recent log'; fi
     return "$failed"
 }
 
 case "${1:-}" in
+    check) launcher check ;;
     diagnose) diagnose; exit $? ;;
     start|stop|restart|reload|status) ;;
-    *) echo "Usage: $0 {start|stop|restart|reload|status|diagnose}" >&2; exit 2 ;;
+    *) echo "Usage: $0 {start|stop|restart|reload|status|diagnose|check}" >&2; exit 2 ;;
 esac
 [[ -d "${PIDFILE%/*}" ]] || mkdir -p "$(dirname "$PIDFILE")" || exit 1
 exec 9> "$PIDFILE.lock" || exit 1
@@ -173,7 +297,7 @@ flock -x 9 || exit 1
 case "$1" in
     start) start ;;
     stop) stop ;;
-    restart|reload) stop && start ;;
+    restart|reload) (launcher check) && stop && start ;;
     status)
         if running; then echo "sunshine is running (PID $pid)"
         elif children_remain; then echo "sunshine children still running"; exit 1
