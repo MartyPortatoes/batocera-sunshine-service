@@ -9,7 +9,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Shell syntax and lint
         run: |
-          bash -n sunshine install.sh
+          bash -n sunshine
+          bash -n install.sh
           shellcheck sunshine install.sh
       - name: Updater and Linux service tests
         run: python3 -m unittest discover -s tests -v

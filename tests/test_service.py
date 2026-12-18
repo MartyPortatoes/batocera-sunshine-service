@@ -61,5 +61,53 @@ class ServiceTests(unittest.TestCase):
         self.assertNotEqual(self.pidfile.read_text(), old)
         self.assertIn('previous startup', log.read_text())
 
+    def test_stop_waits_for_child_after_leader_exits(self):
+        fake = self.root / 'bin/sunshine-service-current'
+        fake.write_text("""#!/usr/bin/env python3
+import os, signal, time
+from pathlib import Path
+def shutdown(*args):
+    time.sleep(0.6)
+    Path(os.environ['HOME'], 'child-stopped').touch()
+    raise SystemExit
+if os.fork() == 0:
+    signal.signal(signal.SIGTERM, shutdown)
+time.sleep(12)
+""")
+        self.call('start')
+        self.call('stop')
+        self.assertTrue((self.root / 'child-stopped').exists())
+
+    def test_pid_write_failure_does_not_leave_process_running(self):
+        # File writes fail with EFBIG even under root. Directory creation still works.
+        fake = self.root / 'bin/sunshine-service-current'
+        fake.write_text('#!/bin/bash\nmkdir "$HOME/$$"\nexec sleep 15\n')
+        result = subprocess.run(['bash', '-c', 'trap "" XFSZ; ulimit -f 0; exec bash "$1" start',
+                                 'test', str(ROOT / 'sunshine')], env=self.env,
+                                capture_output=True, timeout=8)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(b'Sunshine failed to start', result.stderr)
+        for marker in self.root.iterdir():
+            if marker.name.isdigit():
+                pid = int(marker.name)
+                try:
+                    os.kill(pid, 0)
+                except ProcessLookupError:
+                    continue
+                os.kill(pid, signal.SIGKILL)
+                self.fail('Failed start left a live service')
+
+    def test_rotation_only_at_start_above_limit(self):
+        self.env['SUNSHINE_LOG_MAX_BYTES'] = '8'
+        log = self.root / 'logs/sunshine.log'
+        log.parent.mkdir()
+        log.write_text('old startup\n')
+        self.call('start')
+        archive = log.with_name('sunshine.log.1')
+        self.assertEqual(archive.read_text(), 'old startup\n')
+        log.write_text('new startup\n')
+        self.call('start')
+        self.assertEqual(log.read_text(), 'new startup\n')
+
 
 if __name__ == '__main__': unittest.main()

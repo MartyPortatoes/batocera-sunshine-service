@@ -12,42 +12,91 @@ LOGFILE=${SUNSHINE_LOGFILE:-$ROOT/logs/sunshine.log}
 DISPLAY_VALUE=${SUNSHINE_DISPLAY:-:0.0}
 LIBRARY_PATH=${SUNSHINE_LIBRARY_PATH:-$ROOT/extra-libs}
 
-start_ticks() {
-    [[ -r "/proc/$1/stat" ]] || return 1
-    sed 's/.*) //' "/proc/$1/stat" | awk '{print $20}'
+# /proc/PID/stat fields 3 onward follow the last ") " (comm can contain spaces).
+process_info() {
+    local stat
+    local -a fields
+    IFS= read -r stat 2>/dev/null < "/proc/$1/stat" || return 1
+    read -r -a fields <<< "${stat##*) }"
+    (( ${#fields[@]} >= 20 )) || return 1
+    [[ ${fields[0]} != Z && ${fields[19]} =~ ^[0-9]+$ ]] || return 1
+    pgid=${fields[2]}
+    ticks=${fields[19]}
 }
 
 running() {
-    [[ -r "$PIDFILE" ]] || return 1
+    pid=
+    saved_ticks=
+    [[ -f "$PIDFILE" && -r "$PIDFILE" ]] || return 1
     read -r pid saved_ticks < "$PIDFILE" || return 1
-    [[ "$pid" =~ ^[0-9]+$ && "$saved_ticks" =~ ^[0-9]+$ ]] || return 1
-    kill -0 "$pid" 2>/dev/null || return 1
-    [[ "$(start_ticks "$pid")" == "$saved_ticks" ]] || return 1
-    [[ "$(ps -o pgid= -p "$pid" | tr -d ' ')" == "$pid" ]]
+    [[ "$pid" =~ ^[1-9][0-9]*$ && "$saved_ticks" =~ ^[0-9]+$ ]] || return 1
+    process_info "$pid" && [[ "$ticks" == "$saved_ticks" && "$pgid" == "$pid" ]]
+}
+
+# Never signal a group on the basis of a missing leader. Block a second
+# instance while children from a previous stop are still draining.
+children_remain() {
+    [[ "$pid" =~ ^[1-9][0-9]*$ && "$saved_ticks" =~ ^[0-9]+$ && ! -e "/proc/$pid" ]] &&
+        kill -0 -- "-$pid" 2>/dev/null
+}
+
+prepare_log() {
+    local limit=${SUNSHINE_LOG_MAX_BYTES:-10485760} size
+    mkdir -p "$(dirname "$LOGFILE")" || return 1
+    if [[ ! "$limit" =~ ^(0|[1-9][0-9]{0,17})$ ]]; then
+        echo 'Invalid SUNSHINE_LOG_MAX_BYTES' >&2
+        return 1
+    fi
+    if [[ "$limit" != 0 && -f "$LOGFILE" && ! -L "$LOGFILE" ]]; then
+        size=$(stat -c %s -- "$LOGFILE") || return 1
+        if (( size >= limit )); then
+            mv -f -- "$LOGFILE" "$LOGFILE.1" || return 1
+        fi
+    fi
 }
 
 start() {
     if running; then echo "sunshine is already running (PID $pid)"; return 0; fi
+    if children_remain; then echo 'Sunshine children still running' >&2; return 1; fi
     if [[ ! -x "$APPIMAGE" ]]; then
         echo "Sunshine is not installed: run sunshine-update VERSION --activate first" >&2
         return 1
     fi
-    mkdir -p "$(dirname "$LOGFILE")" || return 1
+    if [[ -L "$PIDFILE" || ( -e "$PIDFILE" && ! -f "$PIDFILE" ) ]]; then
+        echo "Invalid PID file: $PIDFILE" >&2
+        return 1
+    fi
+    prepare_log || return 1
     # A separate process group contains the AppImage runtime and its children.
     setsid env HOME="$ROOT" DISPLAY="$DISPLAY_VALUE" \
         LD_LIBRARY_PATH="$LIBRARY_PATH${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
         "$APPIMAGE" system_tray=disabled >> "$LOGFILE" 2>&1 < /dev/null 9>&- &
-    pid=$!
+    local child=$! started=
     for ((n=0; n<20; n++)); do
-        saved_ticks=$(start_ticks "$pid") || { sleep 0.1; continue; }
-        printf '%s %s\n' "$pid" "$saved_ticks" > "$PIDFILE"
-        if running; then
-            sleep 1
-            if running; then echo "sunshine started (PID $pid)"; return 0; fi
+        process_info "$child" || break
+        started=$ticks
+        if [[ "$pgid" == "$child" ]]; then
+            if printf '%s %s\n' "$child" "$started" > "$PIDFILE"; then
+                sleep 1
+                if running && [[ "$pid" == "$child" && "$saved_ticks" == "$started" ]]; then
+                    echo "sunshine started (PID $pid)"
+                    return 0
+                fi
+            fi
             break
         fi
-        sleep 0.1
+        sleep 0.05
     done
+    # Only clean up our newly launched child and its private group.
+    if ! process_info "$child" || [[ "$ticks" == "$started" ]]; then
+        kill -TERM -- "-$child" 2>/dev/null || kill -TERM "$child" 2>/dev/null || :
+        for ((n=0; n<20; n++)); do
+            kill -0 -- "-$child" 2>/dev/null || break
+            sleep 0.05
+        done
+        kill -KILL -- "-$child" 2>/dev/null || :
+        wait "$child" 2>/dev/null || :
+    fi
     rm -f "$PIDFILE"
     echo "Sunshine failed to start; inspect $LOGFILE" >&2
     return 1
@@ -56,28 +105,78 @@ start() {
 stop() {
     if running; then
         kill -TERM -- "-$pid" || return 1
-        for ((n=0; n<100; n++)); do
-            running || break
-            sleep 0.1
-        done
-        if running; then echo "Sunshine did not stop cleanly" >&2; return 1; fi
+    elif ! children_remain; then
+        rm -f "$PIDFILE" || return 1
+        echo "sunshine stopped"
+        return 0
     fi
-    rm -f "$PIDFILE"
+    for ((n=0; n<100; n++)); do
+        kill -0 -- "-$pid" 2>/dev/null || break
+        sleep 0.1
+    done
+    if kill -0 -- "-$pid" 2>/dev/null; then
+        echo "Sunshine process group $pid did not stop cleanly" >&2
+        return 1
+    fi
+    rm -f "$PIDFILE" || return 1
     echo "sunshine stopped"
 }
 
+# Offline hints only. Never start Sunshine or print unfiltered log lines.
+diagnose() {
+    local tool device recent='' codec found=0 failed=0
+    for tool in bash python3 setsid flock stat mv mkdir dirname rm tail; do
+        if ! command -v "$tool" >/dev/null; then
+            echo "Missing dependency: $tool"
+            failed=1
+        fi
+    done
+    if [[ -f "$APPIMAGE" && -x "$APPIMAGE" ]]; then
+        echo 'AppImage executable'
+    else
+        echo 'AppImage missing or not executable'
+        failed=1
+    fi
+    if [[ "$DISPLAY_VALUE" =~ ^:([0-9]+)(\.[0-9]+)?$ && -S "/tmp/.X11-unix/X${BASH_REMATCH[1]}" ]]; then
+        echo "X11 socket present for $DISPLAY_VALUE"
+    else
+        echo "Check X11 display $DISPLAY_VALUE (local socket unconfirmed)"
+    fi
+    for device in /dev/uhid /dev/uinput; do
+        if [[ -c "$device" && -w "$device" ]]; then
+            echo "$device writable"
+        else
+            echo "Check $device access"
+        fi
+    done
+    if [[ -f "$LOGFILE" && -r "$LOGFILE" ]]; then
+        recent=$(tail -n 500 -- "$LOGFILE")
+    fi
+    for codec in H.264 HEVC AV1; do
+        if [[ "$recent" == *"Found $codec encoder:"* ]]; then
+            echo "$codec encoder reported in recent log"
+            found=1
+        fi
+    done
+    if (( ! found )); then echo 'Encoder support unconfirmed in recent log'; fi
+    return "$failed"
+}
+
 case "${1:-}" in
+    diagnose) diagnose; exit $? ;;
     start|stop|restart|reload|status) ;;
-    *) echo "Usage: $0 {start|stop|restart|reload|status}" >&2; exit 2 ;;
+    *) echo "Usage: $0 {start|stop|restart|reload|status|diagnose}" >&2; exit 2 ;;
 esac
-mkdir -p "$(dirname "$PIDFILE")" || exit 1
-exec 9> "$PIDFILE.lock"
+[[ -d "${PIDFILE%/*}" ]] || mkdir -p "$(dirname "$PIDFILE")" || exit 1
+exec 9> "$PIDFILE.lock" || exit 1
 flock -x 9 || exit 1
 case "$1" in
     start) start ;;
     stop) stop ;;
     restart|reload) stop && start ;;
     status)
-        if running; then echo "sunshine is running (PID $pid)"; else echo "sunshine is stopped"; exit 1; fi
+        if running; then echo "sunshine is running (PID $pid)"
+        elif children_remain; then echo "sunshine children still running"; exit 1
+        else echo "sunshine is stopped"; exit 1; fi
         ;;
 esac

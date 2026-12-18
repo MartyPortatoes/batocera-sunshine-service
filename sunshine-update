@@ -40,8 +40,8 @@ def select_asset(release, architecture):
     asset = matches[0]
     if not isinstance(asset.get('size'), int) or asset['size'] <= 0:
         raise ValueError('Release has no valid asset size')
-    digest = asset.get('digest', '')
-    if not re.fullmatch(r'sha256:[0-9a-fA-F]{64}', digest):
+    digest = asset.get('digest') or ''
+    if not isinstance(digest, str) or not re.fullmatch(r'sha256:[0-9a-fA-F]{64}', digest):
         raise ValueError('Release has no published SHA-256 digest; refusing unverified installation')
     url = asset['browser_download_url']
     if not url.startswith('https://github.com/LizardByte/Sunshine/releases/download/'):
@@ -49,13 +49,32 @@ def select_asset(release, architecture):
     return asset
 
 
-def download_verified(asset, target_dir, opener=request):
+def checksum(path):
+    digest = hashlib.sha256()
+    with path.open('rb') as source:
+        while chunk := source.read(1024 * 1024):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def download_verified(asset, target_dir, opener=request, *, version=None):
     expected = asset['digest'].split(':', 1)[1].lower()
     target_dir.mkdir(parents=True, exist_ok=True)
-    target = target_dir / asset['name']
-    if target.exists() and hashlib.sha256(target.read_bytes()).hexdigest() == expected:
-        target.chmod(0o755)
-        return target
+    if version is not None:
+        if not re.fullmatch(r'v?[0-9]+(?:\.[0-9]+)+', version):
+            raise ValueError('Unexpected release tag')
+        version = version.removeprefix('v')
+    target = target_dir / f"Sunshine_{version or 'legacy'}_x86_64_{expected}.AppImage"
+    # Reuse an existing versioned download, but never overwrite a pre-upgrade asset.
+    old = target_dir / asset['name']
+    candidates = [target] if old.name == 'sunshine.AppImage' else [target, old]
+    for candidate in candidates:
+        if (not candidate.is_symlink() and candidate.is_file()
+                and candidate.stat().st_size == asset['size'] and checksum(candidate) == expected):
+            candidate.chmod(0o755)
+            return candidate
+    if target.exists() or target.is_symlink():
+        raise ValueError(f'Cached image failed verification. Inspect and move it aside first: {target}')
     fd, temp_name = tempfile.mkstemp(prefix='.sunshine-download-', dir=target_dir)
     staged = Path(temp_name)
     try:
@@ -63,8 +82,10 @@ def download_verified(asset, target_dir, opener=request):
         digest = hashlib.sha256()
         with os.fdopen(fd, 'wb') as out, opener(asset['browser_download_url']) as source:
             while chunk := source.read(1024 * 1024):
-                out.write(chunk)
                 count += len(chunk)
+                if count > asset['size']:
+                    raise ValueError('Download exceeds declared size')
+                out.write(chunk)
                 digest.update(chunk)
             out.flush()
             os.fsync(out.fileno())
@@ -81,36 +102,156 @@ def activate(target, link):
     staged = link.with_name(link.name + '.staged')
     staged.unlink(missing_ok=True)
     staged.symlink_to(target.name)
-    os.replace(staged, link)
+    try:
+        os.replace(staged, link)
+    finally:
+        staged.unlink(missing_ok=True)
+
+
+def selected_image(link):
+    if not link.is_symlink():
+        if link.exists():
+            raise ValueError(f'Refusing to replace non-symlink {link}')
+        return None
+    name = os.readlink(link)
+    if Path(name).name != name or not name.endswith('.AppImage'):
+        raise ValueError('Expected a local AppImage selection')
+    return link.with_name(name)
+
+
+def previous_image(history):
+    if not history.is_file():
+        raise ValueError('No previous selection recorded')
+    digest, name = history.read_text().strip().split(' ', 1)
+    if Path(name).name != name or not name.endswith('.AppImage'):
+        raise ValueError('Invalid previous selection')
+    target = history.with_name(name)
+    if (target.is_symlink() or not target.is_file() or not os.access(target, os.X_OK)
+            or checksum(target) != digest):
+        raise ValueError('Previous AppImage is missing, changed or not executable')
+    return target
+
+
+def restore(current, old, command):
+    if old is None:
+        current.unlink()
+        return
+    activate(old, current)
+    print('Restored previous selection:', old.name, file=sys.stderr)
+    if command and old.is_file() and not old.is_symlink():
+        try:
+            subprocess.run(command, check=True)
+        except (OSError, subprocess.SubprocessError) as recovery:
+            raise ValueError(f'Previous selection also failed to restart: {recovery}') from recovery
+
+
+def switch_image(root, target, restart):
+    current = root / 'bin/sunshine-service-current'
+    history = root / 'bin/.sunshine-previous'
+    old = selected_image(current)
+    command = [str(root / 'services/sunshine'), 'restart'] if restart else None
+    if old == target:
+        # A prior --activate may have selected this image without starting it.
+        if command:
+            try:
+                subprocess.run(command, check=True)
+            except (OSError, subprocess.SubprocessError):
+                if history.is_file():
+                    restore(current, previous_image(history), command)
+                    history.unlink()
+                raise
+        return
+
+    # Prepare history before switching, but commit it only after a successful restart.
+    staged = None
+    try:
+        if old and old.is_file() and not old.is_symlink():
+            digest = checksum(old)
+            with tempfile.NamedTemporaryFile(mode='w', dir=current.parent, delete=False) as out:
+                staged = Path(out.name)
+                out.write(f'{digest} {old.name}\n')
+        activate(target, current)
+        try:
+            if command:
+                subprocess.run(command, check=True)
+            if staged:
+                os.replace(staged, history)
+            else:
+                history.unlink(missing_ok=True)
+        except (OSError, subprocess.SubprocessError):
+            restore(current, old, command)
+            raise
+    finally:
+        if staged:
+            staged.unlink(missing_ok=True)
+
+
+def lookup(version):
+    with request(release_url(version)) as response:
+        release = json.load(response)
+    if version == 'stable' and (release.get('prerelease') or release.get('draft')):
+        raise ValueError('Stable lookup unexpectedly returned a draft or prerelease')
+    tag = release.get('tag_name') or ''
+    if not re.fullmatch(r'v?[0-9]+(?:\.[0-9]+)+', tag):
+        raise ValueError('Unexpected release tag')
+    if version != 'stable' and version.removeprefix('v') != tag.removeprefix('v'):
+        raise ValueError('Release tag differs from requested version')
+    return tag, select_asset(release, platform.machine())
+
+
+def notify(directory, tag, asset):
+    selected = selected_image(directory / 'sunshine-service-current')
+    if not selected or not selected.is_file():
+        print(f'No image selected. Latest stable Sunshine: {tag}')
+        return
+    match = re.fullmatch(r'Sunshine_([0-9]+(?:\.[0-9]+)+)_x86_64(?:_[0-9a-f]{64})?\.AppImage',
+                         selected.name)
+    if not match:
+        if checksum(selected) != asset['digest'].split(':')[1].lower():
+            print(f'Unknown selected version. Latest stable Sunshine: {tag}')
+        return
+    current = match.group(1)
+    if tuple(map(int, tag.removeprefix('v').split('.'))) > tuple(map(int, current.split('.'))):
+        print(f'Sunshine update available: {current} -> {tag}')
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('version', nargs='?', default='stable')
-    parser.add_argument('--check', action='store_true', help='Show official release metadata without installing')
-    parser.add_argument('--activate', action='store_true', help='Select the verified download for the next service start')
-    parser.add_argument('--restart', action='store_true', help='Restart the installed service after activation')
+    parser.add_argument('version', nargs='?', help='Numeric tag or stable (default)')
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument('--notify', action='store_true', help='Print a notice for a newer stable release')
+    modes.add_argument('--diagnose', action='store_true', help='Report local service and hardware hints offline')
+    modes.add_argument('--check', action='store_true', help='Show release metadata without installing')
+    modes.add_argument('--activate', action='store_true', help='Select the download for the next start')
+    modes.add_argument('--rollback', action='store_true', help='Select the previous local image offline')
+    parser.add_argument('--restart', action='store_true', help='Restart after activation or rollback')
     args = parser.parse_args(argv)
-    if args.restart and not args.activate:
-        parser.error('--restart requires --activate')
-    with request(release_url(args.version)) as response:
-        release = json.load(response)
-    if args.version == 'stable' and (release.get('prerelease') or release.get('draft')):
-        raise ValueError('Stable lookup unexpectedly returned a draft or prerelease')
-    asset = select_asset(release, platform.machine())
-    print(f"{release['tag_name']}: {asset['name']} ({asset['digest']})")
-    if args.check:
-        return 0
+    if args.restart and not (args.activate or args.rollback):
+        parser.error('--restart requires --activate or --rollback')
+    if (args.rollback or args.diagnose or args.notify) and args.version:
+        parser.error('Rollback, notifications and diagnostics do not take a version')
     root = Path(os.environ.get('SUNSHINE_SERVICE_ROOT', '/userdata/system'))
-    (root / 'bin').mkdir(parents=True, exist_ok=True)
-    with (root / 'bin/.sunshine-update.lock').open('a') as lock:
+    if args.diagnose:
+        return subprocess.run([str(root / 'services/sunshine'), 'diagnose']).returncode
+    directory = root / 'bin'
+    if not args.rollback:
+        tag, asset = lookup(args.version or 'stable')
+        if args.notify:
+            notify(directory, tag, asset)
+            return 0
+        print(f"{tag}: {asset['name']} ({asset['digest']})")
+        if args.check:
+            return 0
+    directory.mkdir(parents=True, exist_ok=True)
+    with (directory / '.sunshine-update.lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        target = download_verified(asset, root / 'bin')
-        if args.activate:
-            activate(target, root / 'bin/sunshine-service-current')
-            print('Selected verified AppImage:', target.name)
-            if args.restart:
-                subprocess.run([str(root / 'services/sunshine'), 'restart'], check=True)
+        if args.rollback:
+            target = previous_image(directory / '.sunshine-previous')
+        else:
+            target = download_verified(asset, directory, version=tag)
+        if args.activate or args.rollback:
+            switch_image(root, target, args.restart)
+            print('Selected AppImage:', target.name)
         else:
             print('Downloaded only. Select it with --activate; add --restart to restart Sunshine.')
     return 0

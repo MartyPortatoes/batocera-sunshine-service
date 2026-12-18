@@ -5,3 +5,6 @@
 # SUNSHINE_LIBRARY_PATH=/userdata/system/extra-libs
 # SUNSHINE_APPIMAGE=/userdata/system/bin/sunshine-service-current
 # SUNSHINE_LOGFILE=/userdata/system/logs/sunshine.log
+
+# Rotate at the next start, keeping one archive. Zero disables rotation.
+# SUNSHINE_LOG_MAX_BYTES=10485760
